@@ -1,8 +1,11 @@
 # Ledger (Speculos) tests
 
-These tests check that a singlesig wallet holding **only the Ledger's public key** can have all
-its transactions signed by the **stock Ledger Bitcoin app**, with no wallet policy registration:
-creating UTXOs, plain BTC sends, and the RGB operations (BFA mint, send, receive, burn).
+These tests check that wallets holding **only the Ledger's public key** can have their
+transactions signed by the **stock Ledger Bitcoin app**:
+
+- singlesig, with no wallet policy registration: creating UTXOs, plain BTC sends, and the RGB
+  operations (BFA mint, send, receive, burn);
+- multisig (vanilla side only), through a registered wallet policy.
 
 They run on [Speculos](https://github.com/LedgerHQ/speculos), Ledger's device simulator, and are
 `#[ignore]`d, so a plain `cargo test` never runs them.
@@ -92,18 +95,54 @@ LEDGER_PY=.venv-ledger/bin/python \
 - `ledger_speculos_bridge`: the Ledger wallet issues a BFA (as the bridge wallet does), mints to a
   regular wallet after the ERC-20 lock on anvil, receives, sends and burns. Every PSBT is signed
   by the Ledger.
+- `ledger_speculos_multisig_vanilla`: a 2-of-3 vanilla multisig spend, with the descriptor built
+  by rgb-lib, co-signed by the Ledger through a registered policy and by a software cosigner,
+  then finalized. Needs neither the hub nor the test services.
+- `ledger_speculos_multisig_colored_account_refused`: the app refuses to export the colored
+  account of a multisig wallet (see below).
 
-Both tests use the one device, so they never run at the same time (`#[serial(ledger)]`).
+The tests use the one device, so they never run at the same time (`#[serial(ledger)]`).
 
 Optional environment: `LEDGER_PY` (default `python3`), `LEDGER_SIGNER` (default
 `tests/ledger/ledger_sign.py`), `LEDGER_SCREENS` (where the screens the device showed are
 appended, default `<temp dir>/rgb-lib-ledger-screens.log`), `LEDGER_HOST`, `LEDGER_APDU_PORT`,
 `LEDGER_API_PORT`. `ledger_sign.py info` prints the fingerprint and xPub, to check the setup.
 
+## Multisig
+
+A multisig wallet is never signed by the stock app without a **registered wallet policy**: the
+user approves the policy once on the device, the device returns an HMAC, and the host has to keep
+it and pass it with every later request.
+
+rgb-lib's multisig descriptor is `tr(<NUMS>/0/*,multi_a(k,<key>/0/*,...))` with every key
+`[fp/86'/coin'/0']xpub`. The matching BIP-388 policy replaces each `/0/*` with `/<0;1>/*` (the
+descriptor is its first branch): `tr(@0/<0;1>/*,multi_a(k,@1/<0;1>/*,...))`, with the NUMS xPub
+as the keyless `@0`. `ledger_sign.py ms-sign` builds it from the descriptor. Checked on Speculos:
+
+- the app accepts the policy, with the NUMS key (shown as "Dummy key");
+- it derives the same scripts as rgb-lib (the addresses only differ in their prefix, `tb1p` for
+  the testnet app and `bcrt1p` for regtest);
+- it signs the Taproot script path of a spend, and the signatures satisfy the descriptor.
+
+Known limits:
+
+- **Colored side: not possible with the stock app, as things are.** The colored account of a
+  multisig wallet is fixed at coin type 827167' (827166' on mainnet). The testnet app refuses to
+  export that xPub (`0x6a82`), even with the user confirming (the mainnet one was not tried), so a Ledger cannot be a cosigner for the
+  colored descriptor. `MultisigKeys`/`Cosigner` have no keychain layout override like the one of
+  `SinglesigKeys`. Giving them one is a follow-up: with both sides under `m/86'/coin'/0'` the
+  colored and the vanilla descriptors need different keychains (they would be the same descriptor
+  if the thresholds are equal), and the hub and the other cosigners have to build the same ones.
+- The multisig change goes to keychain 0, which the Ledger doesn't treat as change: the screen
+  shows it as an outgoing amount.
+- The multisig operations through the hub (`create_utxos_init`, `send_init`, ...) were not run
+  with a Ledger cosigner. The hub tests don't pass on the macOS setup used here (401 "Missing or
+  invalid credentials", also on `master`).
+
 ## What it does not cover
 
 - A real device: only the Nano X app on Speculos was tried.
-- The multisig wallets and the federated signer / enclave path used by the bridge services: this
-  is the singlesig wallet only.
-- Wallet policy registration and non-standard keychains (a keychain other than 0 and 1 needs a
-  registered policy).
+- The federated signer / enclave signing path used by the bridge services.
+- Multisig operations through the hub, and the colored side of a multisig wallet (see above).
+- Non-standard keychains of a singlesig wallet: a keychain other than 0 and 1 needs a registered
+  policy.

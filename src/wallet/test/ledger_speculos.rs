@@ -1,11 +1,15 @@
-//! Manual tests of the singlesig wallet signing with a real Ledger Bitcoin app, run on Speculos
-//! (Ledger's device simulator). They are `#[ignore]`d: they need the setup described in
+//! Manual tests of wallets signing with a real Ledger Bitcoin app, run on Speculos (Ledger's
+//! device simulator). They are `#[ignore]`d: they need the setup described in
 //! `tests/ledger/README.md` and are run with `--ignored`.
 //!
 //! The wallet only has the Ledger's public key: both sides (colored and vanilla) live under the
 //! one standard BIP-86 account, so the stock `tr(@0/**)` policy signs everything, with no
 //! wallet policy registration. Vanilla uses keychain 1 (the one the Ledger treats as change) and
 //! colored keychain 0.
+//!
+//! The multisig tests need a registered wallet policy, as the stock app signs no multisig
+//! otherwise: they cover the vanilla side only, as the colored side of a multisig wallet is on
+//! coin type 827167', whose xPub the app doesn't export (see `tests/ledger/README.md`).
 //!
 //! Environment (all optional):
 //! - `LEDGER_PY`: the Python interpreter with `tests/ledger/requirements.txt` installed
@@ -37,27 +41,35 @@ fn run_signer(args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-// sign a PSBT on the Ledger, then finalize it with the wallet
-fn ledger_sign(wallet: &Wallet, psbt: &str) -> String {
+// a unique temporary file path
+fn ledger_tmp(ext: &str) -> PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir();
-    let id = format!(
-        "rgb-lib-ledger-{}-{}",
+    std::env::temp_dir().join(format!(
+        "rgb-lib-ledger-{}-{}.{ext}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::SeqCst)
-    );
-    let (psbt_in, psbt_out) = (dir.join(format!("{id}.in")), dir.join(format!("{id}.out")));
-    let screens = std::env::var("LEDGER_SCREENS").unwrap_or_else(|_| {
-        dir.join("rgb-lib-ledger-screens.log")
+    ))
+}
+
+// the file where the screens shown by the device are logged
+fn ledger_screens() -> String {
+    std::env::var("LEDGER_SCREENS").unwrap_or_else(|_| {
+        std::env::temp_dir()
+            .join("rgb-lib-ledger-screens.log")
             .to_string_lossy()
             .to_string()
-    });
+    })
+}
+
+// sign a PSBT on the Ledger, then finalize it with the wallet
+fn ledger_sign(wallet: &Wallet, psbt: &str) -> String {
+    let (psbt_in, psbt_out) = (ledger_tmp("in"), ledger_tmp("out"));
     fs::write(&psbt_in, psbt).unwrap();
     let signed_inputs = run_signer(&[
         "sign",
         &psbt_in.to_string_lossy(),
         &psbt_out.to_string_lossy(),
-        &screens,
+        &ledger_screens(),
     ]);
     println!("ledger signed {} input(s)", signed_inputs.trim());
     let signed = fs::read_to_string(&psbt_out).unwrap().trim().to_string();
@@ -316,4 +328,160 @@ fn ledger_speculos_standard_policy() {
     let rcv_balance = rcv_party.get_asset_balance(&asset.asset_id);
     println!("receiver balance: {rcv_balance:?}");
     assert_eq!(rcv_balance.settled, 66);
+}
+
+// A 2-of-3 vanilla multisig spend co-signed by the Ledger. The multisig descriptor is the one
+// rgb-lib builds; the Ledger signs it through a registered wallet policy (the user approves the
+// registration on the device), a software cosigner signs the second share, and the miniscript
+// finalizer checks the signatures.
+#[cfg(feature = "electrum")]
+#[test]
+#[ignore = "needs a Ledger app on Speculos, see tests/ledger/README.md"]
+#[parallel]
+#[serial(ledger)]
+fn ledger_speculos_multisig_vanilla() {
+    use bdk_wallet::bitcoin::{
+        Amount as BtcAmount, TxIn, XOnlyPublicKey,
+        absolute::LockTime,
+        taproot::{Signature as TapSignature, TapLeafHash},
+        transaction::Version,
+    };
+
+    let net = BitcoinNetwork::Regtest;
+    let info: Value = serde_json::from_str(&run_signer(&["info"])).unwrap();
+    let ledger_xpub = info["xpub"].as_str().unwrap().to_string();
+    let k1 = generate_keys(net, WitnessVersion::Taproot);
+    let k2 = generate_keys(net, WitnessVersion::Taproot);
+    // the Ledger only has the standard account: its colored xPub is not used by the vanilla side
+    let ledger = Cosigner {
+        account_xpub_vanilla: ledger_xpub.clone(),
+        account_xpub_colored: ledger_xpub,
+        vanilla_keychain: None,
+        master_fingerprint: info["fp"].as_str().unwrap().to_string(),
+    };
+    let keys = MultisigKeys::new(
+        vec![
+            ledger,
+            Cosigner::from_keys(&k1, None),
+            Cosigner::from_keys(&k2, None),
+        ],
+        2,
+        2,
+    );
+    let descriptors = keys.build_descriptors(net).unwrap();
+    println!("vanilla descriptor: {}", descriptors.vanilla);
+
+    // an offline BDK wallet on the multisig descriptors, with a fabricated funding transaction
+    let mut bdk_wallet =
+        BdkWallet::create(descriptors.colored.clone(), descriptors.vanilla.clone())
+            .network(BdkNetwork::from(net))
+            .create_wallet_no_persist()
+            .unwrap();
+    let vanilla_addr = bdk_wallet
+        .reveal_next_address(KeychainKind::Internal)
+        .address;
+    let rcv_addr = bdk_wallet
+        .reveal_next_address(KeychainKind::External)
+        .address;
+    let funding = bdk_wallet::bitcoin::Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint {
+                txid: Txid::from_str(&"11".repeat(32)).unwrap(),
+                vout: 0,
+            },
+            ..Default::default()
+        }],
+        output: vec![TxOut {
+            value: BtcAmount::from_sat(100_000),
+            script_pubkey: vanilla_addr.script_pubkey(),
+        }],
+    };
+    let outpoint = OutPoint {
+        txid: funding.compute_txid(),
+        vout: 0,
+    };
+    bdk_wallet.apply_unconfirmed_txs([(std::sync::Arc::new(funding), 1_000)]);
+    let mut builder = bdk_wallet.build_tx();
+    builder
+        .manually_selected_only()
+        .add_utxo(outpoint)
+        .unwrap()
+        .add_recipient(rcv_addr.script_pubkey(), BtcAmount::from_sat(50_000))
+        .fee_rate(FeeRate::from_sat_per_vb(2).unwrap());
+    let mut psbt = builder.finish().unwrap();
+
+    // the Ledger registers the policy of the descriptor and signs its share
+    let (descriptor_file, psbt_file, sigs_file) =
+        (ledger_tmp("desc"), ledger_tmp("psbt"), ledger_tmp("sigs"));
+    fs::write(&descriptor_file, &descriptors.vanilla).unwrap();
+    fs::write(&psbt_file, psbt.to_string()).unwrap();
+    let signed_inputs = run_signer(&[
+        "ms-sign",
+        &descriptor_file.to_string_lossy(),
+        &psbt_file.to_string_lossy(),
+        &sigs_file.to_string_lossy(),
+        &ledger_screens(),
+    ]);
+    println!("ledger signed {} input(s)", signed_inputs.trim());
+    let sigs: Vec<Value> = serde_json::from_str(&fs::read_to_string(&sigs_file).unwrap()).unwrap();
+    assert_eq!(sigs.len(), 1);
+    let ledger_sig = &sigs[0];
+    psbt.inputs[0].tap_script_sigs.insert(
+        (
+            XOnlyPublicKey::from_str(ledger_sig["pubkey"].as_str().unwrap()).unwrap(),
+            TapLeafHash::from_str(ledger_sig["leaf"].as_str().unwrap()).unwrap(),
+        ),
+        TapSignature::from_slice(&hex::decode(ledger_sig["sig"].as_str().unwrap()).unwrap())
+            .unwrap(),
+    );
+    for file in [descriptor_file, psbt_file, sigs_file] {
+        let _ = fs::remove_file(file);
+    }
+
+    // a software cosigner signs the other share
+    create_test_data_dir();
+    let cosigner_wallet = Wallet::new(
+        get_test_wallet_data(&get_test_data_dir_string()),
+        SinglesigKeys::from_keys(&k1, None),
+    )
+    .unwrap();
+    let sign_options = SignOptions {
+        trust_witness_utxo: true,
+        ..Default::default()
+    };
+    psbt = Psbt::from_str(
+        &cosigner_wallet
+            .sign_psbt(psbt.to_string(), Some(sign_options.clone()))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(psbt.inputs[0].tap_script_sigs.len(), 2);
+
+    // the finalizer checks the signatures: 3 key slots (one empty), the script and the control block
+    assert!(bdk_wallet.finalize_psbt(&mut psbt, sign_options).unwrap());
+    let tx = psbt.extract_tx().unwrap();
+    assert_eq!(tx.input[0].witness.len(), 5);
+}
+
+// The stock app doesn't export the xPub of the colored account of a multisig wallet (coin type
+// 827167'), not even with the user confirming on the device: a Ledger cannot be a cosigner for
+// the colored side of a multisig wallet as long as that account is mandatory.
+#[cfg(feature = "electrum")]
+#[test]
+#[ignore = "needs a Ledger app on Speculos, see tests/ledger/README.md"]
+#[parallel]
+#[serial(ledger)]
+fn ledger_speculos_multisig_colored_account_refused() {
+    let export = |path: &str| -> Value {
+        serde_json::from_str(&run_signer(&["xpub", path, &ledger_screens()])).unwrap()
+    };
+    // the standard account is exported
+    assert!(export("m/86'/1'/0'")["xpub"].is_string());
+    // the colored account of a multisig wallet is refused (status 0x6a82)
+    let colored = export("m/86'/827167'/0'");
+    println!("colored account export: {colored}");
+    assert_eq!(colored["xpub"], Value::Null);
+    assert!(colored["error"].as_str().unwrap().contains("0x6a82"));
 }
