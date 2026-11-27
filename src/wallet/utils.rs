@@ -1397,6 +1397,38 @@ mod tests_keychain_layout {
         assert!(matches!(err, Error::InvalidKeychainLayout { .. }));
     }
 
+    // Ledger Bitcoin app layout: both sides under the one standard BIP-86 account, so the stock
+    // `tr(@0/**)` policy (keychains <0;1>) signs without registering a custom wallet policy.
+    // Vanilla takes keychain 1, the one the Ledger treats as change, so the user's own vanilla
+    // change is not shown as an outgoing payment; colored takes keychain 0 (checked on Speculos).
+    #[test]
+    fn ledger_standard_policy_layout() {
+        for (net, coin) in [(BitcoinNetwork::Mainnet, 0), (BitcoinNetwork::Signet, 1)] {
+            let keys = generate_keys(net, WitnessVersion::Taproot);
+            let (_, account_xpub, _) =
+                get_account_data_at_coin_type(&net, &keys.mnemonic, coin, WitnessVersion::Taproot)
+                    .unwrap();
+            let overrides = KeychainLayoutOverrides {
+                colored_keychain: Some(0),
+                colored_coin_type: Some(coin),
+                vanilla_coin_type: Some(coin),
+            };
+            let layout = KeychainLayout::resolve(&net, &overrides, Some(1)).unwrap();
+            let descs = get_descriptors_from_xpubs(
+                &keys.master_fingerprint,
+                &account_xpub,
+                &account_xpub,
+                &layout,
+                WitnessVersion::Taproot,
+            )
+            .unwrap();
+            let fp = &keys.master_fingerprint;
+            assert!(norm(&descs.vanilla).contains(&format!("[{fp}/86'/{coin}'/0'/1]")));
+            assert!(norm(&descs.colored).contains(&format!("[{fp}/86'/{coin}'/0'/0]")));
+            assert_ne!(descs.colored, descs.vanilla);
+        }
+    }
+
     #[test]
     fn single_account_layout_from_xpubs() {
         // hardware-wallet layout: both sides under the one exported BIP-86 account
