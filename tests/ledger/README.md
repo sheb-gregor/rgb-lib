@@ -5,7 +5,7 @@ transactions signed by the **stock Ledger Bitcoin app**:
 
 - singlesig, with no wallet policy registration: creating UTXOs, plain BTC sends, and the RGB
   operations (BFA mint, send, receive, burn);
-- multisig (vanilla side only), through a registered wallet policy.
+- multisig, both sides, through a registered wallet policy per side.
 
 They run on [Speculos](https://github.com/LedgerHQ/speculos), Ledger's device simulator, and are
 `#[ignore]`d, so a plain `cargo test` never runs them.
@@ -95,11 +95,12 @@ LEDGER_PY=.venv-ledger/bin/python \
 - `ledger_speculos_bridge`: the Ledger wallet issues a BFA (as the bridge wallet does), mints to a
   regular wallet after the ERC-20 lock on anvil, receives, sends and burns. Every PSBT is signed
   by the Ledger.
-- `ledger_speculos_multisig_vanilla`: a 2-of-3 vanilla multisig spend, with the descriptor built
-  by rgb-lib, co-signed by the Ledger through a registered policy and by a software cosigner,
-  then finalized. Needs neither the hub nor the test services.
-- `ledger_speculos_multisig_colored_account_refused`: the app refuses to export the colored
-  account of a multisig wallet (see below).
+- `ledger_speculos_multisig_vanilla` and `ledger_speculos_multisig_colored`: a 2-of-3 multisig
+  spend of each side, with the descriptors built by rgb-lib, co-signed by the Ledger through a
+  registered policy and by a software cosigner, then finalized. The Ledger cosigner uses the
+  keychain layout of the cosigner (below). They need neither the hub nor the test services.
+- `ledger_speculos_multisig_colored_account_refused`: the app refuses to export the default
+  colored account of a multisig wallet (see below).
 
 The tests use the one device, so they never run at the same time (`#[serial(ledger)]`).
 
@@ -112,12 +113,33 @@ appended, default `<temp dir>/rgb-lib-ledger-screens.log`), `LEDGER_HOST`, `LEDG
 
 A multisig wallet is never signed by the stock app without a **registered wallet policy**: the
 user approves the policy once on the device, the device returns an HMAC, and the host has to keep
-it and pass it with every later request.
+it and pass it with every later request. A multisig wallet has two descriptors, colored and
+vanilla, so the Ledger needs two policies.
 
-rgb-lib's multisig descriptor is `tr(<NUMS>/0/*,multi_a(k,<key>/0/*,...))` with every key
-`[fp/86'/coin'/0']xpub`. The matching BIP-388 policy replaces each `/0/*` with `/<0;1>/*` (the
-descriptor is its first branch): `tr(@0/<0;1>/*,multi_a(k,@1/<0;1>/*,...))`, with the NUMS xPub
-as the keyless `@0`. `ledger_sign.py ms-sign` builds it from the descriptor. Checked on Speculos:
+**Layout of the Ledger cosigner.** By default the colored account of a cosigner is on coin type
+827167' (827166' on mainnet), and the testnet app refuses to export that xPub (`0x6a82`), even
+with the user confirming (the mainnet app was not tried; see
+`ledger_speculos_multisig_colored_account_refused`). So the `Cosigner` of the Ledger overrides the
+layout, like the singlesig keys do, to have both sides on the standard account
+`m/86'/<coin>'/0'`, with the same xPub on both and distinct keychains:
+
+| field                                       | value                              |
+|---------------------------------------------|------------------------------------|
+| `account_xpub_colored`, `account_xpub_vanilla` | the Ledger's xPub of that account |
+| `keychain_layout.colored_coin_type`, `keychain_layout.vanilla_coin_type` | `0` mainnet, `1` testnet/regtest |
+| `keychain_layout.colored_keychain`          | `0`                                |
+| `vanilla_keychain`                          | `1`                                |
+
+The other cosigners keep their default layout. The layout is part of the `Cosigner` (and of its
+string form, which gets three more optional parts), so every party building the descriptors from
+the cosigners must be given the Ledger cosigner **with** its layout, or it builds other
+descriptors. The hub identifies a cosigner by its xPub and needs no change.
+
+**The policy.** rgb-lib's multisig descriptor is
+`tr(<NUMS>/0/*,multi_a(k,<key>/<keychain>/*,...))` with every key `[fp/86'/coin'/0']xpub`. The
+matching BIP-388 policy gives each key a `/<n;n+1>/*` pair (the descriptor is its first branch)
+and the NUMS xPub is the keyless `@0`: `tr(@0/<0;1>/*,multi_a(k,@1/<0;1>/*,@2/<1;2>/*,...))`.
+`ledger_sign.py ms-sign` builds it from the descriptor. Checked on Speculos for both sides:
 
 - the app accepts the policy, with the NUMS key (shown as "Dummy key");
 - it derives the same scripts as rgb-lib (the addresses only differ in their prefix, `tb1p` for
@@ -126,15 +148,9 @@ as the keyless `@0`. `ledger_sign.py ms-sign` builds it from the descriptor. Che
 
 Known limits:
 
-- **Colored side: not possible with the stock app, as things are.** The colored account of a
-  multisig wallet is fixed at coin type 827167' (827166' on mainnet). The testnet app refuses to
-  export that xPub (`0x6a82`), even with the user confirming (the mainnet one was not tried), so a Ledger cannot be a cosigner for the
-  colored descriptor. `MultisigKeys`/`Cosigner` have no keychain layout override like the one of
-  `SinglesigKeys`. Giving them one is a follow-up: with both sides under `m/86'/coin'/0'` the
-  colored and the vanilla descriptors need different keychains (they would be the same descriptor
-  if the thresholds are equal), and the hub and the other cosigners have to build the same ones.
-- The multisig change goes to keychain 0, which the Ledger doesn't treat as change: the screen
-  shows it as an outgoing amount.
+- The multisig change goes to the same keychain as the receives (the descriptors have one
+  keychain per side), which the Ledger doesn't treat as change: the screen shows it as an
+  outgoing amount.
 - The multisig operations through the hub (`create_utxos_init`, `send_init`, ...) were not run
   with a Ledger cosigner. The hub tests don't pass on the macOS setup used here (401 "Missing or
   invalid credentials", also on `master`).
@@ -143,6 +159,6 @@ Known limits:
 
 - A real device: only the Nano X app on Speculos was tried.
 - The federated signer / enclave signing path used by the bridge services.
-- Multisig operations through the hub, and the colored side of a multisig wallet (see above).
+- Multisig operations through the hub (see above).
 - Non-standard keychains of a singlesig wallet: a keychain other than 0 and 1 needs a registered
   policy.

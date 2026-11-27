@@ -14,7 +14,7 @@ usage:
       the "Sign transaction" screen, then both buttons to approve.
   ledger_sign.py ms-sign <descriptor_file> <psbt_in> <sigs_out> <screens_log>
       register on the device the wallet policy matching an rgb-lib multisig descriptor
-      (`tr(<NUMS>/0/*,multi_a(<k>,<key>/0/*,...))`, the Ledger being one of the keys), sign the
+      (`tr(<NUMS>/0/*,multi_a(<k>,<key>/<keychain>/*,...))`, the Ledger being one of the keys), sign the
       PSBT with it and write the Ledger's Taproot script signatures to <sigs_out> as JSON:
       [{"input", "pubkey", "leaf", "sig"}]. The PSBT is not touched, the caller merges them.
 
@@ -100,16 +100,20 @@ def with_buttons(screens_log, action):
 def multisig_policy(descriptor, name="rgb-ms-test"):
     """The BIP-388 wallet policy of an rgb-lib multisig descriptor.
 
-    The NUMS internal key and the cosigner keys all use `/0/*` in the descriptor; a policy needs
-    a `<M;N>/*` pair, and its first branch (`/0/*`) is the descriptor.
+    The descriptor is `tr(<NUMS>/0/*,multi_a(<k>,<key>/<keychain>/*,...))`. A policy needs a
+    `<M;N>/*` pair for each key, and its first branch is the descriptor: each key gets
+    `<keychain;keychain+1>`, so the Ledger key on keychain 1 is `<1;2>`.
     """
     match = re.fullmatch(r"tr\((\w+)/0/\*,multi_a\((\d+),(.*)\)\)", descriptor.strip())
     if not match:
         raise ValueError(f"not an rgb-lib multisig descriptor: {descriptor}")
     nums, threshold, keys = match.groups()
-    infos = [nums] + [key[: -len("/0/*")] for key in keys.split(",")]
-    placeholders = ",".join(f"@{i}/<0;1>/*" for i in range(1, len(infos)))
-    template = f"tr(@0/<0;1>/*,multi_a({threshold},{placeholders}))"
+    infos, placeholders = [nums], []
+    for index, key in enumerate(keys.split(","), start=1):
+        key_info, keychain = re.fullmatch(r"(.*)/(\d+)/\*", key).groups()
+        infos.append(key_info)
+        placeholders.append(f"@{index}/<{keychain};{int(keychain) + 1}>/*")
+    template = f"tr(@0/<0;1>/*,multi_a({threshold},{','.join(placeholders)}))"
     return WalletPolicy(name, template, infos)
 
 

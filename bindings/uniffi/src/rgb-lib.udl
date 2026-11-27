@@ -768,6 +768,7 @@ dictionary CosignerData {
   string account_xpub_vanilla;
   string account_xpub_colored;
   u8? vanilla_keychain;
+  KeychainLayoutOverrides keychain_layout;
   string master_fingerprint;
 };
 

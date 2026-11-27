@@ -22,6 +22,17 @@ pub struct Cosigner {
     pub account_xpub_colored: String,
     /// Account index (default: 0)
     pub vanilla_keychain: Option<u8>,
+    /// Overrides of the default keychain layout of this cosigner (default: none).
+    ///
+    /// Each cosigner carries its own layout, so all the parties building the multisig
+    /// descriptors from the same cosigners get the same ones. A cosigner whose signer exports
+    /// only the standard account (a Ledger) sets both coin types to the standard one, with the
+    /// two sides on distinct keychains, and both account xPubs to the xPub of that account (see
+    /// [`KeychainLayoutOverrides`]).
+    ///
+    /// Flattened when serialized: its fields sit next to `vanilla_keychain`.
+    #[serde(flatten)]
+    pub keychain_layout: KeychainLayoutOverrides,
     /// Master fingerprint
     pub master_fingerprint: String,
 }
@@ -33,8 +44,15 @@ impl Cosigner {
             account_xpub_vanilla: keys.account_xpub_vanilla.clone(),
             account_xpub_colored: keys.account_xpub_colored.clone(),
             vanilla_keychain,
+            keychain_layout: KeychainLayoutOverrides::default(),
             master_fingerprint: keys.master_fingerprint.clone(),
         }
+    }
+
+    /// Set the overrides of the default keychain layout of this cosigner.
+    pub fn with_keychain_layout(mut self, keychain_layout: KeychainLayoutOverrides) -> Self {
+        self.keychain_layout = keychain_layout;
+        self
     }
 }
 
@@ -48,6 +66,26 @@ impl fmt::Display for Cosigner {
             self.account_xpub_colored,
             self.vanilla_keychain.unwrap_or(KEYCHAIN_BTC)
         )?;
+        // the layout overrides follow only if there are any, so the strings of the cosigners with
+        // the default layout don't change; an empty part is a default
+        if self.keychain_layout != KeychainLayoutOverrides::default() {
+            let part = |v: Option<String>| v.unwrap_or_default();
+            write!(
+                f,
+                ":{}:{}:{}",
+                part(self.keychain_layout.colored_keychain.map(|v| v.to_string())),
+                part(
+                    self.keychain_layout
+                        .colored_coin_type
+                        .map(|v| v.to_string())
+                ),
+                part(
+                    self.keychain_layout
+                        .vanilla_coin_type
+                        .map(|v| v.to_string())
+                ),
+            )?;
+        }
         Ok(())
     }
 }
@@ -57,9 +95,9 @@ impl FromStr for Cosigner {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let parts: Vec<&str> = s.split(':').collect();
-        if parts.len() != 4 {
+        if parts.len() != 4 && parts.len() != 7 {
             return Err(Error::InvalidCosigner {
-                details: format!("expected 3 or 4 colon-separated parts, got {}", parts.len()),
+                details: format!("expected 4 or 7 colon-separated parts, got {}", parts.len()),
             });
         }
         let master_fingerprint = parts[0].to_string();
@@ -77,10 +115,37 @@ impl FromStr for Cosigner {
         let vanilla_keychain = parts[3].parse::<u8>().map_err(|_| Error::InvalidCosigner {
             details: format!("invalid vanilla_keychain value '{}'", parts[3]),
         })?;
+        // optional layout overrides: colored keychain, colored coin type, vanilla coin type
+        let optional = |name: &str, part: &str| -> Result<Option<u32>, Error> {
+            if part.is_empty() {
+                return Ok(None);
+            }
+            part.parse::<u32>()
+                .map(Some)
+                .map_err(|_| Error::InvalidCosigner {
+                    details: format!("invalid {name} value '{part}'"),
+                })
+        };
+        let keychain_layout = if parts.len() == 7 {
+            KeychainLayoutOverrides {
+                colored_keychain: optional("colored_keychain", parts[4])?
+                    .map(|v| {
+                        u8::try_from(v).map_err(|_| Error::InvalidCosigner {
+                            details: format!("invalid colored_keychain value '{v}'"),
+                        })
+                    })
+                    .transpose()?,
+                colored_coin_type: optional("colored_coin_type", parts[5])?,
+                vanilla_coin_type: optional("vanilla_coin_type", parts[6])?,
+            }
+        } else {
+            KeychainLayoutOverrides::default()
+        };
         Ok(Cosigner {
             account_xpub_vanilla,
             account_xpub_colored,
             vanilla_keychain: Some(vanilla_keychain),
+            keychain_layout,
             master_fingerprint,
         })
     }
@@ -129,30 +194,53 @@ impl MultisigKeys {
         check_threshold(self.threshold_colored)?;
         check_threshold(self.threshold_vanilla)?;
 
-        let btc_coin = get_coin_type(&bitcoin_network, false);
-        let rgb_coin = get_coin_type(&bitcoin_network, true);
-
-        let key_for = |c: &Cosigner, coin: u32, rgb: bool| -> Result<String, Error> {
+        let key_for = |c: &Cosigner, rgb: bool| -> Result<String, Error> {
             Fingerprint::from_str(&c.master_fingerprint).map_err(|_| Error::InvalidCosigner {
                 details: format!("invalid master_fingerprint '{}'", c.master_fingerprint),
             })?;
-            let (xpub_str, xpub_type, keychain) = if rgb {
-                (&c.account_xpub_colored, "colored", KEYCHAIN_RGB)
+            let layout =
+                KeychainLayout::resolve(&bitcoin_network, &c.keychain_layout, c.vanilla_keychain)?;
+            let parse_xpub = |xpub_str: &str, xpub_type: &str| -> Result<Xpub, Error> {
+                let xpub = Xpub::from_str(xpub_str).map_err(|_| Error::InvalidCosigner {
+                    details: format!("invalid {xpub_type} xpub '{xpub_str}'"),
+                })?;
+                if xpub.network != bitcoin_network.into() {
+                    return Err(Error::InvalidCosigner {
+                        details: format!("{xpub_type} xpub '{xpub_str}' is for the wrong network"),
+                    });
+                }
+                Ok(xpub)
+            };
+            let xpub_colored = parse_xpub(&c.account_xpub_colored, "colored")?;
+            let xpub_vanilla = parse_xpub(&c.account_xpub_vanilla, "vanilla")?;
+            // with a custom layout, the two sides share an account exactly when they share a
+            // coin type: the account xPubs must then be the same key, and different keys
+            // otherwise (see the singlesig keys)
+            if c.keychain_layout != KeychainLayoutOverrides::default() {
+                let same_coin = layout.colored_coin_type == layout.vanilla_coin_type;
+                let same_key = xpub_colored.public_key == xpub_vanilla.public_key
+                    && xpub_colored.chain_code == xpub_vanilla.chain_code;
+                if same_coin != same_key {
+                    return Err(Error::InvalidKeychainLayout {
+                        details: s!(
+                            "account xpubs are inconsistent with the configured coin types"
+                        ),
+                    });
+                }
+            }
+            let (xpub, coin, keychain) = if rgb {
+                (
+                    xpub_colored,
+                    layout.colored_coin_type,
+                    layout.colored_keychain,
+                )
             } else {
                 (
-                    &c.account_xpub_vanilla,
-                    "vanilla",
-                    c.vanilla_keychain.unwrap_or(KEYCHAIN_BTC),
+                    xpub_vanilla,
+                    layout.vanilla_coin_type,
+                    layout.vanilla_keychain,
                 )
             };
-            let xpub = Xpub::from_str(xpub_str).map_err(|_| Error::InvalidCosigner {
-                details: format!("invalid {xpub_type} xpub '{xpub_str}'"),
-            })?;
-            if xpub.network != bitcoin_network.into() {
-                return Err(Error::InvalidCosigner {
-                    details: format!("{xpub_type} xpub '{xpub_str}' is for the wrong network"),
-                });
-            }
             let origin = format!(
                 "[{}/{}'/{}'/{}']",
                 c.master_fingerprint, PURPOSE, coin, ACCOUNT
@@ -164,8 +252,8 @@ impl MultisigKeys {
         let mut colored_keys = Vec::with_capacity(cosigners_len);
         let mut vanilla_keys = Vec::with_capacity(cosigners_len);
         for c in &self.cosigners {
-            colored_keys.push(key_for(c, rgb_coin, true)?);
-            vanilla_keys.push(key_for(c, btc_coin, false)?);
+            colored_keys.push(key_for(c, true)?);
+            vanilla_keys.push(key_for(c, false)?);
         }
 
         // deterministic key order so all parties build the same descriptor
@@ -2642,7 +2730,7 @@ mod test {
     fn cosigner_parse_invalid() {
         // invalid number of parts
         let result = Cosigner::from_str("invalid");
-        assert_matches!(result.as_ref().unwrap_err(), Error::InvalidCosigner { details: d } if d == "expected 3 or 4 colon-separated parts, got 1");
+        assert_matches!(result.as_ref().unwrap_err(), Error::InvalidCosigner { details: d } if d == "expected 4 or 7 colon-separated parts, got 1");
 
         // invalid master fingerprint
         let result = Cosigner::from_str(
@@ -2667,5 +2755,224 @@ mod test {
             "abcd1234:tpubDDu9rJ9wzT7eueYDT2S6SLRHekx2nzth5tEFDMa4kp9yV3KwrLxdSMBhcFYbvN4i9fCiMg9xaXhd13zEENAi47jZuEwFHQfR6qzzEoVVvgk:tpubDDWKRHFqLA3YRTVAVMaxdS7EZHV1y6BTuHozCExoyXXRQBF92kvAi5d7xog5Mg4jfy8HK1cMMUYQNSZmEtLhz9gAWyDLvK74Vz9oJA3xBSo:invalid",
         );
         assert_matches!(result.as_ref().unwrap_err(), Error::InvalidCosigner { details: d } if d == "invalid vanilla_keychain value 'invalid'");
+    }
+
+    // the xPub of the standard account (coin type 1', for the regtest keys) of the keys
+    fn standard_account_xpub(keys: &Keys) -> String {
+        crate::wallet::utils::get_account_data_at_coin_type(
+            &BitcoinNetwork::Regtest,
+            &keys.mnemonic,
+            1,
+            WitnessVersion::Taproot,
+        )
+        .unwrap()
+        .1
+        .to_string()
+    }
+
+    // both sides on the standard account: colored keychain 0, vanilla keychain 1
+    fn standard_account_layout() -> KeychainLayoutOverrides {
+        KeychainLayoutOverrides {
+            colored_keychain: Some(0),
+            colored_coin_type: Some(1),
+            vanilla_coin_type: Some(1),
+        }
+    }
+
+    fn standard_account_cosigner(keys: &Keys) -> Cosigner {
+        let xpub = standard_account_xpub(keys);
+        Cosigner {
+            account_xpub_vanilla: xpub.clone(),
+            account_xpub_colored: xpub,
+            vanilla_keychain: Some(1),
+            keychain_layout: standard_account_layout(),
+            master_fingerprint: keys.master_fingerprint.clone(),
+        }
+    }
+
+    #[test]
+    fn cosigner_keychain_layout_descriptors() {
+        let net = BitcoinNetwork::Regtest;
+        let ledger_keys = generate_keys(net, WitnessVersion::Taproot);
+        let keys_1 = generate_keys(net, WitnessVersion::Taproot);
+        let keys_2 = generate_keys(net, WitnessVersion::Taproot);
+        let ledger = standard_account_cosigner(&ledger_keys);
+        let multisig_keys = MultisigKeys::new(
+            vec![
+                ledger.clone(),
+                Cosigner::from_keys(&keys_1, None),
+                Cosigner::from_keys(&keys_2, None),
+            ],
+            2,
+            2,
+        );
+        let descriptors = multisig_keys.build_descriptors(net).unwrap();
+
+        // the layout cosigner has both sides on the standard account, on distinct keychains
+        let fp = &ledger_keys.master_fingerprint;
+        let xpub = standard_account_xpub(&ledger_keys);
+        assert!(
+            descriptors
+                .colored
+                .contains(&format!("[{fp}/86'/1'/0']{xpub}/0/*"))
+        );
+        assert!(
+            descriptors
+                .vanilla
+                .contains(&format!("[{fp}/86'/1'/0']{xpub}/1/*"))
+        );
+        // the other cosigners keep the default layout
+        for keys in [&keys_1, &keys_2] {
+            let fp = &keys.master_fingerprint;
+            assert!(descriptors.colored.contains(&format!(
+                "[{fp}/86'/827167'/0']{}/0/*",
+                keys.account_xpub_colored
+            )));
+            assert!(descriptors.vanilla.contains(&format!(
+                "[{fp}/86'/1'/0']{}/0/*",
+                keys.account_xpub_vanilla
+            )));
+        }
+        assert_ne!(descriptors.colored, descriptors.vanilla);
+
+        // cosigners without overrides: same descriptors as before the layout existed
+        let default_keys = MultisigKeys::new(
+            vec![
+                Cosigner::from_keys(&keys_1, None),
+                Cosigner::from_keys(&keys_2, None),
+            ],
+            2,
+            2,
+        );
+        let default_descriptors = default_keys.build_descriptors(net).unwrap();
+        for (descriptor, coin) in [
+            (&default_descriptors.colored, "827167'"),
+            (&default_descriptors.vanilla, "1'"),
+        ] {
+            assert!(descriptor.starts_with("tr(tpubD6NzVbkr"));
+            assert!(descriptor.contains(&format!("/86'/{coin}/0']")));
+        }
+    }
+
+    #[test]
+    fn cosigner_keychain_layout_errors() {
+        let net = BitcoinNetwork::Regtest;
+        let keys = generate_keys(net, WitnessVersion::Taproot);
+        let build = |cosigner: Cosigner| {
+            MultisigKeys::new(vec![cosigner], 1, 1)
+                .build_descriptors(net)
+                .unwrap_err()
+        };
+        let inconsistent = "account xpubs are inconsistent with the configured coin types";
+        assert!(
+            MultisigKeys::new(vec![standard_account_cosigner(&keys)], 1, 1)
+                .build_descriptors(net)
+                .is_ok()
+        );
+
+        // both sides on the same keychain
+        let mut cosigner = standard_account_cosigner(&keys);
+        cosigner.vanilla_keychain = Some(0);
+        let err = build(cosigner);
+        assert_matches!(err, Error::InvalidKeychainLayout { .. });
+
+        // a coin type that cannot be hardened
+        let mut cosigner = standard_account_cosigner(&keys);
+        cosigner.keychain_layout.colored_coin_type = Some(0x8000_0000);
+        let err = build(cosigner);
+        assert_matches!(err, Error::InvalidKeychainLayout { .. });
+
+        // the xPubs of different accounts with the same coin type
+        let mut cosigner = standard_account_cosigner(&keys);
+        cosigner.account_xpub_colored = keys.account_xpub_colored.clone();
+        let err = build(cosigner);
+        assert_matches!(err, Error::InvalidKeychainLayout { details } if details == inconsistent);
+
+        // the same xPub for both sides with different coin types
+        let mut cosigner = standard_account_cosigner(&keys);
+        cosigner.keychain_layout.colored_coin_type = None;
+        let err = build(cosigner);
+        assert_matches!(err, Error::InvalidKeychainLayout { details } if details == inconsistent);
+    }
+
+    #[test]
+    fn cosigner_keychain_layout_display_and_parse() {
+        let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+
+        // the string of a default cosigner has no layout parts, and parses as before
+        let default = Cosigner::from_keys(&keys, Some(2));
+        assert_eq!(default.to_string().split(':').count(), 4);
+        let parsed = Cosigner::from_str(&default.to_string()).unwrap();
+        assert_eq!(parsed.keychain_layout, KeychainLayoutOverrides::default());
+
+        // a full layout and partial ones (an empty part is a default) round trip
+        for layout in [
+            standard_account_layout(),
+            KeychainLayoutOverrides {
+                colored_keychain: Some(9),
+                colored_coin_type: None,
+                vanilla_coin_type: None,
+            },
+            KeychainLayoutOverrides {
+                colored_keychain: None,
+                colored_coin_type: None,
+                vanilla_coin_type: Some(1),
+            },
+        ] {
+            let cosigner = Cosigner::from_keys(&keys, Some(1)).with_keychain_layout(layout);
+            let string = cosigner.to_string();
+            assert_eq!(string.split(':').count(), 7);
+            assert_eq!(Cosigner::from_str(&string).unwrap(), cosigner);
+        }
+
+        // invalid layout parts
+        let base = Cosigner::from_keys(&keys, Some(1)).to_string();
+        for (suffix, detail) in [
+            (":x::", "invalid colored_keychain value 'x'"),
+            (":300::", "invalid colored_keychain value '300'"),
+            ("::x:", "invalid colored_coin_type value 'x'"),
+            (":::x", "invalid vanilla_coin_type value 'x'"),
+        ] {
+            let result = Cosigner::from_str(&format!("{base}{suffix}"));
+            assert_matches!(
+                result.as_ref().unwrap_err(),
+                Error::InvalidCosigner { details } if details == detail
+            );
+        }
+        // 5 and 6 parts are not valid
+        assert_matches!(
+            Cosigner::from_str(&format!("{base}:1")).unwrap_err(),
+            Error::InvalidCosigner { .. }
+        );
+    }
+
+    #[test]
+    fn cosigner_json_keeps_its_flat_shape() {
+        let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
+
+        // a default cosigner serializes with the layout fields flattened next to the others
+        // (all `None`), and the JSON written before the layout existed still loads
+        let default = Cosigner::from_keys(&keys, Some(3));
+        let json = serde_json::to_string(&default).unwrap();
+        assert!(!json.contains("keychain_layout") && !json.contains("keychainLayout"));
+        assert_eq!(serde_json::from_str::<Cosigner>(&json).unwrap(), default);
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for field in [
+            "colored_keychain",
+            "colored_coin_type",
+            "vanilla_coin_type",
+            "coloredKeychain",
+            "coloredCoinType",
+            "vanillaCoinType",
+        ] {
+            object.remove(field);
+        }
+        assert_eq!(serde_json::from_value::<Cosigner>(value).unwrap(), default);
+
+        let cosigner = default.with_keychain_layout(standard_account_layout());
+        let json = serde_json::to_string(&cosigner).unwrap();
+        assert!(!json.contains("keychain_layout") && !json.contains("keychainLayout"));
+        assert_eq!(serde_json::from_str::<Cosigner>(&json).unwrap(), cosigner);
     }
 }

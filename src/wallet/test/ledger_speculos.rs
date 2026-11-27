@@ -7,9 +7,10 @@
 //! wallet policy registration. Vanilla uses keychain 1 (the one the Ledger treats as change) and
 //! colored keychain 0.
 //!
-//! The multisig tests need a registered wallet policy, as the stock app signs no multisig
-//! otherwise: they cover the vanilla side only, as the colored side of a multisig wallet is on
-//! coin type 827167', whose xPub the app doesn't export (see `tests/ledger/README.md`).
+//! The multisig tests need a registered wallet policy per side, as the stock app signs no
+//! multisig otherwise. The Ledger cosigner overrides the keychain layout of its `Cosigner` to
+//! have both sides on the standard account (the default colored account, coin type 827167',
+//! can't be exported by the app).
 //!
 //! Environment (all optional):
 //! - `LEDGER_PY`: the Python interpreter with `tests/ledger/requirements.txt` installed
@@ -330,16 +331,13 @@ fn ledger_speculos_standard_policy() {
     assert_eq!(rcv_balance.settled, 66);
 }
 
-// A 2-of-3 vanilla multisig spend co-signed by the Ledger. The multisig descriptor is the one
-// rgb-lib builds; the Ledger signs it through a registered wallet policy (the user approves the
-// registration on the device), a software cosigner signs the second share, and the miniscript
-// finalizer checks the signatures.
+// A 2-of-3 multisig spend co-signed by the Ledger, for one side of the wallet. The multisig
+// descriptors are the ones rgb-lib builds; the Ledger cosigner has the standard account for both
+// sides (colored keychain 0, vanilla keychain 1) and signs through a registered wallet policy per
+// side (the user approves each registration on the device), a software cosigner signs the second
+// share, and the miniscript finalizer checks the signatures.
 #[cfg(feature = "electrum")]
-#[test]
-#[ignore = "needs a Ledger app on Speculos, see tests/ledger/README.md"]
-#[parallel]
-#[serial(ledger)]
-fn ledger_speculos_multisig_vanilla() {
+fn ledger_multisig_spend(colored: bool) {
     use bdk_wallet::bitcoin::{
         Amount as BtcAmount, TxIn, XOnlyPublicKey,
         absolute::LockTime,
@@ -352,11 +350,16 @@ fn ledger_speculos_multisig_vanilla() {
     let ledger_xpub = info["xpub"].as_str().unwrap().to_string();
     let k1 = generate_keys(net, WitnessVersion::Taproot);
     let k2 = generate_keys(net, WitnessVersion::Taproot);
-    // the Ledger only has the standard account: its colored xPub is not used by the vanilla side
+    // the Ledger has the standard account only: both sides on it, on distinct keychains
     let ledger = Cosigner {
         account_xpub_vanilla: ledger_xpub.clone(),
         account_xpub_colored: ledger_xpub,
-        vanilla_keychain: None,
+        vanilla_keychain: Some(1),
+        keychain_layout: KeychainLayoutOverrides {
+            colored_keychain: Some(0),
+            colored_coin_type: Some(1),
+            vanilla_coin_type: Some(1),
+        },
         master_fingerprint: info["fp"].as_str().unwrap().to_string(),
     };
     let keys = MultisigKeys::new(
@@ -369,7 +372,20 @@ fn ledger_speculos_multisig_vanilla() {
         2,
     );
     let descriptors = keys.build_descriptors(net).unwrap();
-    println!("vanilla descriptor: {}", descriptors.vanilla);
+    let (descriptor, funded, other) = if colored {
+        (
+            &descriptors.colored,
+            KeychainKind::External,
+            KeychainKind::Internal,
+        )
+    } else {
+        (
+            &descriptors.vanilla,
+            KeychainKind::Internal,
+            KeychainKind::External,
+        )
+    };
+    println!("descriptor: {descriptor}");
 
     // an offline BDK wallet on the multisig descriptors, with a fabricated funding transaction
     let mut bdk_wallet =
@@ -377,12 +393,8 @@ fn ledger_speculos_multisig_vanilla() {
             .network(BdkNetwork::from(net))
             .create_wallet_no_persist()
             .unwrap();
-    let vanilla_addr = bdk_wallet
-        .reveal_next_address(KeychainKind::Internal)
-        .address;
-    let rcv_addr = bdk_wallet
-        .reveal_next_address(KeychainKind::External)
-        .address;
+    let funded_addr = bdk_wallet.reveal_next_address(funded).address;
+    let rcv_addr = bdk_wallet.reveal_next_address(other).address;
     let funding = bdk_wallet::bitcoin::Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
@@ -395,7 +407,7 @@ fn ledger_speculos_multisig_vanilla() {
         }],
         output: vec![TxOut {
             value: BtcAmount::from_sat(100_000),
-            script_pubkey: vanilla_addr.script_pubkey(),
+            script_pubkey: funded_addr.script_pubkey(),
         }],
     };
     let outpoint = OutPoint {
@@ -415,7 +427,7 @@ fn ledger_speculos_multisig_vanilla() {
     // the Ledger registers the policy of the descriptor and signs its share
     let (descriptor_file, psbt_file, sigs_file) =
         (ledger_tmp("desc"), ledger_tmp("psbt"), ledger_tmp("sigs"));
-    fs::write(&descriptor_file, &descriptors.vanilla).unwrap();
+    fs::write(&descriptor_file, descriptor).unwrap();
     fs::write(&psbt_file, psbt.to_string()).unwrap();
     let signed_inputs = run_signer(&[
         "ms-sign",
@@ -465,9 +477,27 @@ fn ledger_speculos_multisig_vanilla() {
     assert_eq!(tx.input[0].witness.len(), 5);
 }
 
-// The stock app doesn't export the xPub of the colored account of a multisig wallet (coin type
-// 827167'), not even with the user confirming on the device: a Ledger cannot be a cosigner for
-// the colored side of a multisig wallet as long as that account is mandatory.
+#[cfg(feature = "electrum")]
+#[test]
+#[ignore = "needs a Ledger app on Speculos, see tests/ledger/README.md"]
+#[parallel]
+#[serial(ledger)]
+fn ledger_speculos_multisig_vanilla() {
+    ledger_multisig_spend(false);
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[ignore = "needs a Ledger app on Speculos, see tests/ledger/README.md"]
+#[parallel]
+#[serial(ledger)]
+fn ledger_speculos_multisig_colored() {
+    ledger_multisig_spend(true);
+}
+
+// The stock app doesn't export the xPub of the default colored account of a multisig wallet (coin
+// type 827167'), not even with the user confirming on the device: a Ledger cosigner needs the
+// keychain layout override of the cosigner, putting the colored side on the standard account.
 #[cfg(feature = "electrum")]
 #[test]
 #[ignore = "needs a Ledger app on Speculos, see tests/ledger/README.md"]
