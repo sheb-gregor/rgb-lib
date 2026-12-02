@@ -739,6 +739,8 @@ mod issue_asset_nia;
 #[cfg(feature = "electrum")]
 mod issue_asset_uda;
 #[cfg(feature = "electrum")]
+mod ledger_speculos;
+#[cfg(feature = "electrum")]
 mod link;
 #[cfg(feature = "electrum")]
 mod list_assets;

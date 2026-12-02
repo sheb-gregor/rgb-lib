@@ -56,7 +56,7 @@ pub use objects::{
 pub use offline::RgbWalletOpsOffline;
 #[cfg(feature = "_online")]
 pub use online::{RgbWalletOpsOnline, check_indexer_url};
-pub use singlesig::{SinglesigKeys, Wallet};
+pub use singlesig::{KeychainLayoutOverrides, SinglesigKeys, Wallet};
 
 pub(crate) use backup::WalletBackup;
 pub(crate) use core::{
